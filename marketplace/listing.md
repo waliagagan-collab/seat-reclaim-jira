@@ -61,22 +61,24 @@ Hero: banner image `assets/banner-1920x1200.png` (or 1120×548 where asked).
 
 ## Pricing (per user per month, each band at its own rate)
 
+Lowered on 15 November 2026 (saved in the Marketplace pricing editor; live after 24 hours) to the same bands as Seat Reclaim for Confluence. 50 users now cost $300 a year instead of $450.
+
 | Users | Price |
 | --- | --- |
 | Up to 10 | Free ("Enable free") |
-| 1–100 | $0.90 |
-| 101–250 | $0.50 |
-| 251–1000 | $0.30 |
-| 1001–2500 | $0.22 |
-| 2501–5000 | $0.18 |
-| 5001–7500 | $0.15 |
-| 7501–10000 | $0.13 |
-| 10001–15000 | $0.11 |
-| 15001–20000 | $0.10 |
-| 20001–25000 | $0.09 |
-| 25001+ | $0.08 |
+| 1–100 | $0.60 |
+| 101–250 | $0.35 |
+| 251–1000 | $0.22 |
+| 1001–2500 | $0.16 |
+| 2501–5000 | $0.13 |
+| 5001–7500 | $0.11 |
+| 7501–10000 | $0.10 |
+| 10001–15000 | $0.09 |
+| 15001–20000 | $0.08 |
+| 20001–25000 | $0.07 |
+| 25001+ | $0.06 |
 
-Totals: $90 at 100 users, $165 at 250, $240 at 500, $390 at 1,000. Multi-instance prices the same.
+Totals: $60 at 100 users, $112.50 at 250, $277.50 at 1,000. Multi-instance prices the same.
 
 ---
 

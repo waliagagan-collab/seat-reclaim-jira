@@ -1,4 +1,5 @@
 import api, { route } from '@forge/api';
+// Every retry request (InvocationError) carries retryData: Forge's runtime fails one without it (seen November 2026).
 import { Queue, InvocationError, InvocationErrorCode } from '@forge/events';
 import {
   fetchApplicationRoles,
@@ -108,6 +109,7 @@ export async function handler(event) {
       return new InvocationError({
         retryAfter: err.retryAfter,
         retryReason: InvocationErrorCode.FUNCTION_UPSTREAM_RATE_LIMITED,
+        retryData: { retry: true },
       });
     }
     // Nothing was committed, so a retry resumes from the last good cursor.
@@ -118,6 +120,7 @@ export async function handler(event) {
       return new InvocationError({
         retryAfter: 15 * (retries + 1),
         retryReason: InvocationErrorCode.FUNCTION_RETRY_REQUEST,
+        retryData: { retry: true },
       });
     }
     return fail(state, String(err?.message ?? err));

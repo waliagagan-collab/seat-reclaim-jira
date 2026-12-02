@@ -24,10 +24,14 @@ export const currentAction = (action, startedAt) =>
  * The plan ignores the protected list on purpose: `isProtected` is reported
  * beside it, so the page can flip protection on one row without reloading
  * everything. The reclaim resolver enforces the list itself.
+ *
+ * Names cost 2 points a person in Jira's hourly limit, counted on `screen`.
+ * `names: false` leaves them out (displayName and email absent), for callers
+ * that already have them or do not show them.
  */
-export async function decorate(rows, context) {
+export async function decorate(rows, context, { names = true, screen = null } = {}) {
   const [people, meta, protectedList, latest] = await Promise.all([
-    fetchUsersBulk(rows.map((r) => r.accountId)),
+    names ? fetchUsersBulk(rows.map((r) => r.accountId), screen) : null,
     getReportMeta(),
     getProtected(),
     getLatestFor(rows.map((r) => r.accountId)),
@@ -42,8 +46,7 @@ export async function decorate(rows, context) {
     });
     return {
       ...r,
-      displayName: people[r.accountId]?.displayName ?? '(unknown)',
-      email: people[r.accountId]?.email ?? null,
+      ...(people ? { displayName: people[r.accountId]?.displayName ?? '(unknown)', email: people[r.accountId]?.email ?? null } : {}),
       reclaimable: plan.reclaimable,
       reason: reasonText(plan),
       freedProducts: plan.freedProducts,

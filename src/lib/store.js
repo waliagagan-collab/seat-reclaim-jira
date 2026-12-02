@@ -44,6 +44,19 @@ const kvs = {
   delete: (key) => retrying(() => forgeKvs.delete(key)),
 };
 
+/**
+ * Storage for Jira's hourly limit (lib/hourly-limit.js keeps its two records
+ * through it: `hourly-limit:spent`, the points this site spent this clock
+ * hour, and `hourly-limit:admin:<hash>`, an administrator check that passed in
+ * the last two minutes, keyed by a hash so the account ID is not kept).
+ * Neither holds an account ID. One try only, with the TTL the kit asks for:
+ * the count is a guide, and a lost write must not slow a page or a scan down.
+ */
+export const limitStore = {
+  get: (key) => forgeKvs.get(key),
+  set: (key, value, options) => forgeKvs.set(key, value, options?.ttl ? { ttl: options.ttl } : undefined),
+};
+
 export const shardOf = (accountId) => {
   let h = 0;
   for (let i = 0; i < accountId.length; i++) {
@@ -444,6 +457,17 @@ export const ACTION_KEY = 'action:started';
 
 export const markActionStarted = () => kvs.set(ACTION_KEY, { at: new Date().toISOString() });
 export const getActionStarted = () => kvs.get(ACTION_KEY);
+
+// ---------------------------------------------------------------------------
+// Which group grants which product, as a reclaim last read it live from Jira:
+// group IDs, group names and product names, and when it was read. No account.
+// A reclaim run uses a read from the last minute again (see index.js).
+// ---------------------------------------------------------------------------
+
+export const RECLAIM_ROLES_KEY = 'reclaim:roles';
+
+export const getReclaimRoles = () => kvs.get(RECLAIM_ROLES_KEY);
+export const setReclaimRoles = (groupsMeta, at = Date.now()) => kvs.set(RECLAIM_ROLES_KEY, { at, groupsMeta });
 
 // ---------------------------------------------------------------------------
 // Settings: the yearly price of one seat, per product. Numbers only.

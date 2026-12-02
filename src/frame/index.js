@@ -61,6 +61,8 @@ function offerDownload(blob, filename) {
 async function refreshCount() {
   try {
     const res = await invoke('getStatus');
+    // Jira could not be asked just now (its hourly limit): say so, and when.
+    if (res?.busy) $('status').textContent = res.error;
     const n = res?.report?.dormantCount ?? 0;
     $('download').textContent = n ? `Download CSV (${n} inactive users)` : 'Download CSV';
     $('download').disabled = !n;
@@ -73,7 +75,8 @@ async function refreshCount() {
 /** Every row through the resolver, as the download writes it. */
 export async function loadTable() {
   const res = await invoke('getAllRows');
-  if (res?.forbidden) throw new Error(res.error);
+  // A refusal, or Jira's hourly limit: never a download with no rows.
+  if (res?.forbidden || res?.busy) throw new Error(res.error);
   const rows = res?.rows ?? [];
   const capped = res?.limit && rows.length >= res.limit ? ` (capped at ${res.limit})` : '';
   return { table: tableOf(rows), count: rows.length, capped, note: notListedNote(res?.notListed) };
@@ -112,7 +115,7 @@ async function download(kind) {
       }
     };
   } catch (err) {
-    $('status').textContent = `Could not build the export: ${err?.message ?? 'no response'}.`;
+    $('status').textContent = `Could not build the export: ${String(err?.message ?? 'no response').replace(/\.$/, '')}.`;
   } finally {
     buttons.forEach((b) => (b.disabled = false));
   }

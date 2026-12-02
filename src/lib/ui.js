@@ -174,3 +174,67 @@ export function notListedText(n) {
  * the entry and marked it (byClosed, restoredByClosed).
  */
 export const CLOSED_ACCOUNT_NAME = 'Closed account';
+
+/** How often a person Jira asked to wait for is sent again in one reclaim run. */
+export const RECLAIM_RESENDS = 2;
+
+/**
+ * Pure: what the page does with the answer to one reclaim batch.
+ *   results  lines for the outcome
+ *   again    people to send again (Jira asked for a short pause; at most twice each)
+ *   waitMs   how long to wait before the next batch (a short pause only, at most a minute)
+ *   stop     { message, waitMs } when Jira's hourly limit (or this site's share) ended
+ *            the run: every person still waiting gets stop.message as their line,
+ *            and nobody is sent again until the time has passed
+ *   end      the run cannot go on for anyone (no licence, not an administrator)
+ * `tries` counts the resends per person and is updated.
+ */
+export function reclaimStep(res, batch, tries = {}) {
+  const out = { results: [], again: [], waitMs: 0, stop: null, end: false };
+  const resend = (accountId, line) => {
+    if ((tries[accountId] = (tries[accountId] ?? 0) + 1) <= RECLAIM_RESENDS) out.again.push(accountId);
+    else out.results.push(line);
+  };
+  if (!res?.ok) {
+    if (res?.stop) {
+      out.stop = res.stop;
+      out.results.push(...batch.map((accountId) => ({ accountId, ok: false, notProcessed: true, error: res.stop.message })));
+    } else if (res?.busy) {
+      // The administrator check could not ask Jira just now: nothing was done.
+      for (const accountId of batch) resend(accountId, { accountId, ok: false, error: res.error });
+      out.waitMs = Math.min(60_000, Number(res.waitMs) || 5000);
+    } else {
+      out.results.push(...batch.map((accountId) => ({ accountId, ok: false, error: res?.error })));
+      out.end = Boolean(res?.unlicensed || res?.forbidden);
+    }
+    return out;
+  }
+  for (const r of res.results ?? []) {
+    // Jira asked for a pause before anything changed for this person: they go
+    // back in the queue, at most twice.
+    if (r.retry) resend(r.accountId, r);
+    else out.results.push(r);
+  }
+  if (res.stop) out.stop = res.stop;
+  else if (res.retryAfter) out.waitMs = Math.min(60, Number(res.retryAfter) || 5) * 1000;
+  return out;
+}
+
+/** Pure: the line for a person the run did not get to because it stopped for the hourly limit. */
+export const notReached = (accountId, stop) => ({ accountId, ok: false, notProcessed: true, error: stop?.message ?? null });
+
+/**
+ * Pure: rows read again without names (after a reclaim or an undo), with the
+ * names and emails the page already has. null when a row has no known name,
+ * so the page reads the list again with names.
+ */
+export function withKnownNames(rows, known) {
+  const byId = new Map((known ?? []).map((r) => [r.accountId, r]));
+  const out = [];
+  for (const r of rows ?? []) {
+    const k = byId.get(r.accountId);
+    if (!k || k.displayName === undefined) return null;
+    out.push({ ...r, displayName: k.displayName, email: k.email ?? null });
+  }
+  return out;
+}

@@ -20,9 +20,11 @@ import {
   getSettings,
   saveSettings,
   markActionStarted,
+  getReclaimRoles,
+  setReclaimRoles,
 } from './lib/store.js';
-import { fetchUsersBulk, fetchApplicationRoles, wasActiveWithin } from './lib/jira.js';
-import { adminOnly } from './lib/admin.js';
+import { fetchUsersBulk, fetchApplicationRoles, wasActiveWithin, ACTIVITY_MOST, ROLES_MOST } from './lib/jira.js';
+import { adminOnly, readOnly } from './lib/admin.js';
 import { normaliseDays, isStale, licenseGate, licenseMessage } from './lib/scan.js';
 import { normaliseSeatCosts, notListed, CLOSED_ACCOUNT_NAME } from './lib/ui.js';
 import { decorate, protectedReasonFor } from './lib/decorate.js';
@@ -36,7 +38,12 @@ import {
   removeFromGroups,
   freedProductsFrom,
   addToGroups,
+  USER_GROUPS_MOST,
+  ADMINISTER_MOST,
+  GROUP_CHANGE_POINTS,
 } from './lib/reclaim.js';
+import { isWaiting, waitMessage, mustWait } from './lib/hourly-limit.js';
+import { openLimit, room, stopOf, PRODUCT } from './lib/limit.js';
 
 // Forge bundles this ESM file with webpack, and the CommonJS `@forge/resolver`
 // arrives as a namespace object rather than the class. Take the default when
@@ -48,6 +55,9 @@ const resolver = new Resolver();
 // Every resolver is admin-only. Defining through this helper means a new
 // resolver can't be added without the check.
 const define = (key, fn) => resolver.define(key, adminOnly(fn));
+// A resolver wrapped in readOnly() only reads: for it a check that passed in
+// the last two minutes is used instead of asking Jira again (lib/admin.js).
+// Nothing that changes Jira, the app's settings or a scan is ever wrapped.
 const queue = new Queue({ key: 'scan-queue' });
 
 const EXPORT_LIMIT = 5000;
@@ -57,6 +67,15 @@ export const RECLAIM_BATCH = 3; // small, so a batch always finishes inside the 
 // A reclaim that started this recently for the same person is taken to be
 // still running (a second click, a second tab). Older than this, it is not.
 const IN_FLIGHT_MS = 60_000;
+/**
+ * The most one person in a reclaim can cost, in Atlassian's points: the live
+ * activity check, their groups, the administrator question and a few group
+ * changes (1 each). A batch does not start a person without this much room;
+ * before the first change it checks again with the exact number of changes.
+ */
+export const PERSON_MOST = ACTIVITY_MOST + USER_GROUPS_MOST + ADMINISTER_MOST + 5 * GROUP_CHANGE_POINTS;
+/** A live read of which group grants which product is used again for this long (see liveGroupsMeta). */
+export const ROLES_FRESH_MS = 60_000;
 
 const licenseRefusal = (context) => {
   const gate = licenseGate(context?.license, context?.environmentType);
@@ -126,28 +145,41 @@ async function resumeScan(state) {
   return getScanState();
 }
 
-define('getStatus', async () => {
+// The page's poll, every 15 seconds while a scan runs. It reads storage only
+// (and the remembered administrator check): nothing from Jira.
+define('getStatus', readOnly(async () => {
   let state = await getScanState();
   if (state?.status === 'running' && state.paused) state = await resumeScan(state);
   const report = await getReportMeta();
-  return { ok: true, state: state ?? null, stale: isStale(state), report: report ?? null };
-});
+  const at = Date.now();
+  // A scan waiting for Jira's hourly limit, in words: it carries on by itself.
+  const waiting = state?.status === 'running' && isWaiting(state.wait, at);
+  return {
+    ok: true,
+    state: state ?? null,
+    stale: isStale(state, at),
+    report: report ?? null,
+    waitText: waiting ? waitMessage(PRODUCT, state.wait, at, 'The scan') : null,
+  };
+}));
 
-define('getPage', async ({ payload, context }) => {
+define('getPage', readOnly(async ({ payload, context, screen }) => {
   const index = Math.max(0, Number(payload?.index) || 0);
-  return { ok: true, index, rows: await decorate(await getReportPage(index), context) };
-});
+  return { ok: true, index, rows: await decorate(await getReportPage(index), context, { screen }) };
+}));
 
-define('getAllRows', async ({ context }) => {
+// `names: false` leaves names and emails out: the page asks for that after a
+// reclaim or an undo, when it already has them (2 points a person otherwise).
+define('getAllRows', readOnly(async ({ payload, context, screen }) => {
   const [meta, rows] = await Promise.all([getReportMeta(), getAllReportRows(EXPORT_LIMIT)]);
   return {
     ok: true,
-    rows: await decorate(rows, context),
+    rows: await decorate(rows, context, { names: payload?.names !== false, screen }),
     limit: EXPORT_LIMIT,
     // Users the scan counted whose rows went when their accounts were closed.
     notListed: notListed(meta?.dormantCount, rows.length, EXPORT_LIMIT),
   };
-});
+}));
 
 define('cancelScan', async () => {
   const state = await getScanState();
@@ -160,7 +192,7 @@ define('cancelScan', async () => {
 
 // --- settings -------------------------------------------------------------------
 
-define('getSettings', async () => ({ ok: true, settings: await getSettings() }));
+define('getSettings', readOnly(async () => ({ ok: true, settings: await getSettings() })));
 
 define('saveSettings', async ({ payload }) => {
   const current = await getSettings();
@@ -178,15 +210,19 @@ define('hideReviewPrompt', async () => {
 
 // --- seats --------------------------------------------------------------------
 
-/** Atlassian's own seat counts, read fresh. Shown before and after a reclaim. */
-define('getSeatCounts', async () => {
-  const roles = await fetchApplicationRoles();
+/**
+ * Atlassian's own seat counts, read fresh. Shown before and after a reclaim.
+ * Refused by Jira's hourly limit, it answers 'busy' with `stop`, and the page
+ * does not start the run (see adminOnly).
+ */
+define('getSeatCounts', readOnly(async ({ screen }) => {
+  const roles = await fetchApplicationRoles(screen);
   return {
     ok: true,
     at: new Date().toISOString(),
     products: roles.map((r) => ({ key: r.key, name: r.name, userCount: r.userCount })),
   };
-});
+}));
 
 // --- protected list -------------------------------------------------------------
 
@@ -200,11 +236,51 @@ define('setProtected', async ({ payload, context }) => {
 // --- reclaim and undo -------------------------------------------------------------
 
 /**
+ * Which group grants which product, read live: groups added or renamed since
+ * the scan would otherwise be missed, and the app would report a seat freed
+ * that is not. A read from the last minute (ROLES_FRESH_MS) is used again, so
+ * a run reads it about once a minute instead of once per batch of three; a
+ * change Jira makes to its product groups in that minute is missed exactly as
+ * one made a moment after a live read would be.
+ *
+ * When it cannot be read (Jira's hourly limit, a short "slow down", or any
+ * other failure) this throws and the batch stops with nobody changed. It no
+ * longer falls back to the scan's map: an access group added since the scan
+ * would be missing from it, and History could then say a product was freed
+ * while the person still holds it through the new group. Stopping keeps every
+ * record true. (An answer that names no access group at all still uses the
+ * scan's map, as before.)
+ */
+async function liveGroupsMeta(limit, meta) {
+  const cached = await getReclaimRoles().catch(() => null);
+  const age = Date.now() - Number(cached?.at);
+  if (cached?.groupsMeta && age >= 0 && age < ROLES_FRESH_MS) return cached.groupsMeta;
+  room(limit, ROLES_MOST);
+  const roles = await fetchApplicationRoles(limit);
+  if (!roles.length) return meta?.groupsMeta ?? {};
+  const groupsMeta = buildGroupsMeta(roles);
+  await setReclaimRoles(groupsMeta).catch(() => {});
+  return groupsMeta;
+}
+
+const SLOW_DOWN_PERSON = 'Jira asked the app to slow down. Nothing was changed for this person.';
+
+/**
  * Reclaim seats for up to RECLAIM_BATCH accounts. For each one: check they are
  * on the current list and still inactive, read their groups live, make sure
  * they are not an administrator, plan again against a live group map (the
  * scan is a snapshot), leave the planned groups as the signed-in admin, and
  * log exactly what changed.
+ *
+ * Jira's hourly limit: the batch is counted against the site's share for a
+ * scan or a reclaim (lib/limit.js). Before the batch, and before each person,
+ * the app checks there is room for everything that person can cost; before
+ * the first group change it checks again for every change that person needs.
+ * When the site's count or Jira says the limit is used up, the batch stops:
+ * nobody is left half way, each person not reached gets a "Not processed"
+ * line, and `stop` tells the page to end the run and when to try again. Only
+ * Jira's own refusal between two group changes can leave a person partly
+ * reclaimed; History records that as `partial`, group by group.
  */
 define('reclaim', async ({ payload, context }) => {
   const refused = licenseRefusal(context);
@@ -223,23 +299,69 @@ define('reclaim', async ({ payload, context }) => {
   // the page (or anyone calling this directly) happens to send.
   if (!meta) return { ok: false, error: 'There is no list yet. Run a scan first.' };
 
-  const [protectedList, roles, reported, latest] = await Promise.all([
-    getProtected(),
-    // Groups added or renamed since the scan would otherwise be missed, and the
-    // app would report a seat freed that is not.
-    fetchApplicationRoles().catch(() => null),
-    getReportedIds(ids),
-    getLatestFor(ids),
-  ]);
-  const groupsMeta = roles?.length ? buildGroupsMeta(roles) : (meta?.groupsMeta ?? {});
+  const limit = await openLimit('scan');
+  try {
+    return await reclaimBatch(ids, meta, context, limit);
+  } finally {
+    await limit.close();
+  }
+});
+
+async function reclaimBatch(ids, meta, context, limit) {
+  const results = [];
+  let retryAfter = null;
+  let stop = null;
+  const answerWith = () => ({
+    ok: true,
+    retryAfter,
+    ...(stop ? { stop } : {}),
+    // Names are not looked up here: the page has them (2 points a person saved).
+    results: results.map((r) => ({ ...r, displayName: null })),
+  });
+  // Everyone from `from` on: the hourly limit stopped the batch before anything changed for them.
+  const notProcessed = (from, err) => {
+    stop = stopOf(err);
+    for (const accountId of ids.slice(from)) results.push({ accountId, ok: false, notProcessed: true, error: stop.message });
+  };
+
+  // Before the batch: the site's count may already say the hourly limit, or
+  // this site's share, is used up. Then nothing is read and nothing changed.
+  try {
+    room(limit, PERSON_MOST);
+  } catch (err) {
+    if (!mustWait(err)) throw err;
+    notProcessed(0, err);
+    return answerWith();
+  }
+
+  const [protectedList, reported, latest] = await Promise.all([getProtected(), getReportedIds(ids), getLatestFor(ids)]);
+
+  let groupsMeta;
+  try {
+    groupsMeta = await liveGroupsMeta(limit, meta);
+  } catch (err) {
+    if (mustWait(err)) {
+      notProcessed(0, err);
+    } else if (err?.rateLimited) {
+      // A short pause before anything changed: the page sends them again.
+      retryAfter = Math.max(retryAfter ?? 0, err.retryAfter ?? 5);
+      for (const accountId of ids) results.push({ accountId, ok: false, retry: true, error: SLOW_DOWN_PERSON });
+    } else {
+      const why = String(err?.message ?? err);
+      for (const accountId of ids) {
+        results.push({ accountId, ok: false, error: `Nothing was changed for this person: the app could not read which groups give each Jira product just now. ${why}` });
+      }
+    }
+    return answerWith();
+  }
+
   const days = normaliseDays(meta?.days);
   const me = context?.accountId;
-  const results = [];
   const skip = (accountId, reason) =>
     results.push({ accountId, ok: false, skipped: true, error: reasonText({ reclaimable: false, reason }) });
-  let retryAfter = null;
 
-  for (const accountId of ids) {
+  for (let i = 0; i < ids.length; i++) {
+    const accountId = ids[i];
     const at = new Date().toISOString();
     try {
       if (!reported.has(accountId)) {
@@ -253,13 +375,16 @@ define('reclaim', async ({ payload, context }) => {
         skip(accountId, 'in-flight');
         continue;
       }
+      // Room for everything this person can cost, before the first read.
+      room(limit, PERSON_MOST);
       // The list may be weeks old. Someone who has used Jira since the scan is
-      // no longer inactive, whatever the list says.
-      if (await wasActiveWithin(accountId, days)) {
+      // no longer inactive, whatever the list says. A failed read throws: it
+      // never counts as inactive.
+      if (await wasActiveWithin(accountId, days, limit)) {
         skip(accountId, 'active-since-scan');
         continue;
       }
-      const userGroups = await fetchUserGroups(accountId);
+      const userGroups = await fetchUserGroups(accountId, limit);
       const plan = planReclaim({
         userGroupIds: userGroups.map((g) => g.groupId),
         groupsMeta,
@@ -272,9 +397,13 @@ define('reclaim', async ({ payload, context }) => {
         if (plan.reason === 'admin') await noteRow(accountId, 'blocked', reasonText(plan)).catch(() => {});
         continue;
       }
+      // Room for the administrator question and every group change this
+      // person needs, before the first change: the share never stops a person
+      // half way. (Their reads are already counted.)
+      room(limit, ADMINISTER_MOST + plan.remove.length * GROUP_CHANGE_POINTS);
       // Jira's own answer on whether this person is an administrator. Anything
       // but a clear "no" leaves them alone.
-      const admin = await hasAdminister(accountId);
+      const admin = await hasAdminister(accountId, limit);
       if (admin !== false) {
         const reason = admin === true ? 'jira-admin' : 'admin-unconfirmed';
         skip(accountId, reason);
@@ -299,10 +428,14 @@ define('reclaim', async ({ payload, context }) => {
       };
       await saveEntry(entry);
 
-      const changes = await removeFromGroups(accountId, plan.remove);
+      const changes = await removeFromGroups(accountId, plan.remove, limit);
       const okCount = changes.filter((c) => c.ok).length;
       const unknownCount = changes.filter((c) => c.unknown).length;
       const failedChange = changes.find((c) => !c.ok);
+      // Jira refused a group change for its hourly limit: the groups from
+      // there on were not tried, and the batch stops after this person.
+      const stoppedAt = changes.find((c) => c.quota);
+      const nothingChanged = Boolean(stoppedAt) && okCount === 0 && unknownCount === 0;
       for (const c of changes) if (c.retryAfter) retryAfter = Math.max(retryAfter ?? 0, c.retryAfter);
       entry.groups = changes;
       entry.freedProducts = freedProductsFrom(changes, plan.keptProducts);
@@ -331,10 +464,13 @@ define('reclaim', async ({ payload, context }) => {
       } catch {
         logged = false;
       }
+      if (stoppedAt) stop = stopOf(stoppedAt);
       results.push({
         accountId,
         ok: okCount === changes.length,
         partial: okCount > 0 && okCount < changes.length,
+        // Refused for the hourly limit at the first group: nothing changed.
+        ...(nothingChanged ? { notProcessed: true } : {}),
         // Jira asked for a pause before the first group: nothing changed, so
         // the page sends this person again after the wait.
         retry: changes.length > 0 && changes.every((c) => c.rateLimited),
@@ -344,16 +480,30 @@ define('reclaim', async ({ payload, context }) => {
         error:
           !logged && okCount
             ? "The groups were left, but the change could not be written to History. Check the person's groups in Atlassian Administration."
-            : (failedChange?.error ?? null),
+            : nothingChanged
+              ? stop.message
+              : (failedChange?.error ?? null),
       });
+      if (stoppedAt) {
+        // Everyone after this person waits for the hour to turn.
+        for (const accountIdLeft of ids.slice(i + 1)) results.push({ accountId: accountIdLeft, ok: false, notProcessed: true, error: stop.message });
+        break;
+      }
     } catch (err) {
+      if (mustWait(err)) {
+        // Jira's hourly limit (or this site's share of it) before anything
+        // changed for this person. They, and everyone after them in the batch,
+        // are not processed; the page ends the run and says when to try again.
+        notProcessed(i, err);
+        break;
+      }
       if (err?.rateLimited) {
         // Jira asked for a pause before anything changed for this person.
         // They, and everyone after them in the batch, are handed back to the
         // page to send again after the wait.
         retryAfter = Math.max(retryAfter ?? 0, err.retryAfter ?? 5);
-        for (const rest of ids.slice(ids.indexOf(accountId))) {
-          results.push({ accountId: rest, ok: false, retry: true, error: 'Jira asked the app to slow down. Nothing was changed for this person.' });
+        for (const rest of ids.slice(i)) {
+          results.push({ accountId: rest, ok: false, retry: true, error: SLOW_DOWN_PERSON });
         }
         break;
       }
@@ -361,30 +511,19 @@ define('reclaim', async ({ payload, context }) => {
     }
   }
 
-  // The names are for the result message only. The changes are already made
-  // and logged, so a failed lookup must not turn the whole answer into an error.
-  let people = null;
-  try {
-    people = await fetchUsersBulk(ids);
-  } catch {
-    /* the page shows the names it already has */
-  }
-  return {
-    ok: true,
-    retryAfter,
-    results: results.map((r) => ({
-      ...r,
-      displayName: people ? (people[r.accountId]?.displayName ?? '(unknown)') : null,
-    })),
-  };
-});
+  return answerWith();
+}
 
 /**
  * Put a user back in exactly the groups one reclaim removed. Deliberately not
  * behind the licence gate: a site whose subscription lapsed must still be able
  * to give people their access back.
  */
-define('undo', async ({ payload, context }) => {
+// Undo asks Jira whether the caller is an administrator every time (it is not
+// wrapped in readOnly). Its group changes are counted as a screen action and never
+// held back by the site's share: putting access back always goes ahead,
+// unless Jira itself refuses for its hourly limit.
+define('undo', async ({ payload, context, screen }) => {
   // As for reclaim: the personal data report waits while this may be running.
   await markActionStarted().catch(() => {});
   const entry = await getEntry(String(payload?.entryId ?? ''));
@@ -395,7 +534,7 @@ define('undo', async ({ payload, context }) => {
   // interrupted: adding someone who is still a member is harmless.
   const removed = (entry.groups ?? []).filter((g) => g.ok || g.unknown || g.pending);
   if (!removed.length) return { ok: false, error: 'That action changed nothing, so there is nothing to undo.' };
-  const changes = await addToGroups(entry.accountId, removed);
+  const changes = await addToGroups(entry.accountId, removed, screen);
   const allBack = changes.every((c) => c.ok);
   const at = new Date().toISOString();
   const updated = {
@@ -410,10 +549,10 @@ define('undo', async ({ payload, context }) => {
   return { ok: allBack, error: allBack ? null : updated.restoreErrors.join(' ') };
 });
 
-define('getHistory', async ({ payload }) => {
+define('getHistory', readOnly(async ({ payload, screen }) => {
   const page = Math.max(0, Number(payload?.page) || 0);
   const { entries, total, pages } = await getLogPage(page);
-  const people = await fetchUsersBulk(entries.flatMap((e) => [e.accountId, e.by, e.restoredBy]));
+  const people = await fetchUsersBulk(entries.flatMap((e) => [e.accountId, e.by, e.restoredBy]), screen);
   const name = (id) => (id ? (people[id]?.displayName ?? '(unknown)') : null);
   return {
     ok: true,
@@ -428,6 +567,6 @@ define('getHistory', async ({ payload }) => {
       restoredByName: e.restoredByClosed ? CLOSED_ACCOUNT_NAME : name(e.restoredBy),
     })),
   };
-});
+}));
 
 export const handler = resolver.getDefinitions();

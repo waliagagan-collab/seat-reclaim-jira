@@ -8,7 +8,11 @@ import {
   fetchActivityPage,
   verifyCandidate,
   wasActiveWithin,
+  VERIFY_MOST,
 } from './lib/jira.js';
+import { mustWait, waitStep, isWaiting, spend } from './lib/hourly-limit.js';
+import { openLimit, room, answer } from './lib/limit.js';
+import { USER_GROUPS_MOST } from './lib/reclaim.js';
 import {
   SHARDS,
   getScanState,
@@ -52,6 +56,23 @@ const ISSUE_PAGE = 50;
 const MAX_ISSUE_PAGES = 400; // sweep ceiling; verify makes a partial sweep harmless
 const MAX_TRANSIENT_RETRIES = 6;
 
+/**
+ * The sweep is kept only while it pays, counted in Atlassian's points. A
+ * sweep page costs 1 + 50 = 51 points. Each person it proves active is
+ * spared the one-by-one check, which costs 2 points (a JQL probe that finds
+ * one work item), so a page pays for itself while it proves about 51 / 2 = 25
+ * people the scan had not seen act yet. The check also takes one request per
+ * person, so the sweep is kept a little longer than that: it stops once the
+ * last SWEEP_RECENT_PAGES pages proved fewer than SWEEP_MIN_NEW_PER_PAGE new
+ * people a page on average (fewer than 3 x 20 = 60 together), or once every
+ * listed user is proven active. Everyone it did not prove active is checked
+ * one by one, so where the sweep stops never changes the list.
+ */
+export const SWEEP_PAGE_POINTS = 1 + ISSUE_PAGE;
+export const CHECK_POINTS = 2;
+export const SWEEP_RECENT_PAGES = 3;
+export const SWEEP_MIN_NEW_PER_PAGE = 20;
+
 export const SWEEP_TRUNCATED_WARNING =
   `This site had more than ${MAX_ISSUE_PAGES * ISSUE_PAGE} issues updated in the window, so the activity sweep stopped at the most recent ${MAX_ISSUE_PAGES * ISSUE_PAGE}. Every remaining user was still checked individually against all issues the app can see, comments included, so the list is not affected. The scan just took longer.`;
 
@@ -74,23 +95,36 @@ export async function handler(event) {
   // running the slice twice and forking the scan.
   if ((body.seq ?? 0) !== (state.seq ?? 0)) return;
 
+  // Waiting for Jira's hourly limit (or this site's share of it). A wake-up
+  // before the time asks Jira nothing: it only sets the next wake-up, at most
+  // 15 minutes on, which also keeps the scan from looking stuck.
+  if (isWaiting(state.wait, now())) {
+    const live = await commit(state, { wait: state.wait }, { delay: waitStep(state.wait.until, now()) });
+    if (live === false) await clearRun(state.run);
+    return undefined;
+  }
+
+  // What this slice reads from Jira is counted against the site's share for a
+  // scan, and stops before a request that no longer fits.
+  let limit = null;
   try {
+    limit = await openLimit('scan');
     let live;
     switch (state.phase) {
       case 'roles':
-        live = await doRoles(state);
+        live = await doRoles(state, limit);
         break;
       case 'members':
-        live = await doMembers(state);
+        live = await doMembers(state, limit);
         break;
       case 'directory':
-        live = await doDirectory(state);
+        live = await doDirectory(state, limit);
         break;
       case 'issues':
-        live = await doIssues(state);
+        live = await doIssues(state, limit);
         break;
       case 'verify':
-        live = await doVerify(state);
+        live = await doVerify(state, limit);
         break;
       case 'finalize':
         live = await doFinalize(state);
@@ -105,6 +139,14 @@ export async function handler(event) {
     if (live === false) await clearRun(state.run);
     return undefined;
   } catch (err) {
+    // The hourly limit, or the share, before anything was collected (the
+    // roles step): the cursor stays where it is and the scan waits. It is
+    // never retried in place and never starts again from zero.
+    if (mustWait(err)) {
+      const live = await waitFor(state, {}, err);
+      if (live === false) await clearRun(state.run);
+      return undefined;
+    }
     if (err.rateLimited) {
       return new InvocationError({
         retryAfter: err.retryAfter,
@@ -124,6 +166,9 @@ export async function handler(event) {
       });
     }
     return fail(state, String(err?.message ?? err));
+  } finally {
+    // What the slice spent goes to the site's count, whatever happened.
+    await limit?.close();
   }
 }
 
@@ -138,7 +183,7 @@ export async function handler(event) {
  * can start before either commits. The late copy writes nothing and pushes
  * nothing.
  */
-async function commit(state, patch, { requeue = true } = {}) {
+async function commit(state, patch, { requeue = true, delay = 0 } = {}) {
   const fresh = await getScanState();
   if (!fresh || fresh.run !== state.run || fresh.status !== 'running') {
     // This slice's scratch writes belong to a run nobody will finish.
@@ -150,10 +195,15 @@ async function commit(state, patch, { requeue = true } = {}) {
   // it, so the platform's retry of the same event is still accepted.
   const seq = requeue ? (fresh.seq ?? 0) + 1 : (fresh.seq ?? 0);
   const next = { ...fresh, ...patch, seq, paused: false };
+  // A wait lasts only as long as a commit keeps it: the first slice that
+  // reads again clears it.
+  if (!patch.wait) delete next.wait;
   await setScanState(next);
   if (requeue) {
     try {
-      await queue.push({ body: { run: state.run, seq } });
+      // A wait for the hourly limit is slept in steps Forge allows (15
+      // minutes at most), one event a step: no push per item.
+      await queue.push({ body: { run: state.run, seq }, ...(delay > 0 ? { delayInSeconds: delay } : {}) });
     } catch (err) {
       // The cursor is saved, so nothing is lost. Forge refuses the push after
       // 1,000 in one chain; any other failure is treated the same. The run is
@@ -174,10 +224,26 @@ async function commit(state, patch, { requeue = true } = {}) {
  * A rate limit mid-slice: save what the slice collected so far, commit the
  * cursor without re-queueing, then rethrow so the handler asks the platform
  * to retry after Retry-After. The retry resumes from the committed cursor.
+ *
+ * Jira's hourly limit, or this site's share of it, is not a short pause: the
+ * slice saves what it collected and its cursor in the same way, and the scan
+ * waits (waitFor) instead of being retried in place.
  */
 async function pause(state, patch, err) {
+  if (mustWait(err)) return waitFor(state, patch, err);
   await commit(state, patch, { requeue: false });
   throw err;
+}
+
+/**
+ * Save the patch with `wait: { until, why }` and queue the next event to
+ * wake the scan once the wait is over (in steps of 15 minutes at most; a
+ * wake-up before `until` asks Jira nothing). The scan carries on from this
+ * cursor, so nothing already read is read again.
+ */
+function waitFor(state, patch, err) {
+  const wait = { until: err.until, why: err.quota ? 'quota' : 'share' };
+  return commit(state, { ...patch, wait }, { delay: waitStep(wait.until, now()) });
 }
 
 async function fail(state, error) {
@@ -197,10 +263,27 @@ async function fail(state, error) {
 
 // --- roles ------------------------------------------------------------------
 
-async function doRoles(state) {
+/**
+ * Pure: the access groups to list, each once, with every product it grants.
+ * A group that grants two products used to be listed twice (2 points a member
+ * each time); a member gets the same products either way.
+ */
+export function memberQueue(roles) {
+  const byGroup = new Map();
+  for (const r of roles ?? []) {
+    for (const g of r.groups ?? []) {
+      const entry = byGroup.get(g.groupId) ?? { groupId: g.groupId, groupName: g.name, products: [], startAt: 0 };
+      if (!entry.products.includes(r.name)) entry.products.push(r.name);
+      byGroup.set(g.groupId, entry);
+    }
+  }
+  return [...byGroup.values()];
+}
+
+async function doRoles(state, limit) {
   let roles;
   try {
-    roles = await fetchApplicationRoles();
+    roles = await fetchApplicationRoles(limit);
   } catch (err) {
     if (err.status === 401 || err.status === 403 || err.status === 404) {
       // Can't see licensing groups: degrade to the site directory and say so.
@@ -229,15 +312,7 @@ async function doRoles(state) {
     });
   }
 
-  const groupQueue = roles.flatMap((r) =>
-    r.groups.map((g) => ({
-      groupId: g.groupId,
-      groupName: g.name,
-      roleKey: r.key,
-      roleName: r.name,
-      startAt: 0,
-    }))
-  );
+  const groupQueue = memberQueue(roles);
 
   return commit(state, {
     phase: 'members',
@@ -252,7 +327,7 @@ async function doRoles(state) {
 
 // --- members ----------------------------------------------------------------
 
-async function doMembers(state) {
+async function doMembers(state, limit) {
   const t0 = now();
   const groupQueue = [...(state.groupQueue ?? [])];
   const collected = [];
@@ -262,16 +337,18 @@ async function doMembers(state) {
     const head = groupQueue[0];
     let page;
     try {
-      page = await fetchGroupMemberPage(head.groupId, head.startAt);
+      page = await fetchGroupMemberPage(head.groupId, head.startAt, limit);
     } catch (err) {
-      if (err.rateLimited) {
+      if (err.rateLimited || mustWait(err)) {
         paused = err;
         break;
       }
       throw err;
     }
+    // A queue saved by the earlier version has one entry per product (roleName).
+    const products = head.products ?? [head.roleName];
     for (const u of page.users) {
-      collected.push({ ...u, products: [head.roleName], groups: [head.groupId] });
+      collected.push({ ...u, products, groups: [head.groupId] });
     }
     if (page.isLast) groupQueue.shift();
     else groupQueue[0] = { ...head, startAt: page.nextStartAt };
@@ -293,7 +370,7 @@ async function doMembers(state) {
 
 // --- directory (fallback) ---------------------------------------------------
 
-async function doDirectory(state) {
+async function doDirectory(state, limit) {
   const t0 = now();
   let startAt = state.directoryCursor ?? 0;
   let isLast = false;
@@ -303,9 +380,9 @@ async function doDirectory(state) {
   for (let i = 0; i < SLICE.directoryPages && !overBudget(t0); i++) {
     let page;
     try {
-      page = await fetchDirectoryPage(startAt, DIRECTORY_PAGE);
+      page = await fetchDirectoryPage(startAt, DIRECTORY_PAGE, limit);
     } catch (err) {
-      if (err.rateLimited) {
+      if (err.rateLimited || mustWait(err)) {
         paused = err;
         break;
       }
@@ -333,28 +410,68 @@ async function doDirectory(state) {
 
 // --- issues (sweep) ---------------------------------------------------------
 
-async function doIssues(state) {
+/**
+ * Pure: should the sweep stop because it no longer pays? `recent` holds how
+ * many new listed users each of the last pages proved active; `unproven` is
+ * how many listed users no page has proved active yet.
+ */
+export function sweepNoLongerPays(recent, unproven) {
+  if (unproven <= 0) return true;
+  if ((recent ?? []).length < SWEEP_RECENT_PAGES) return false;
+  const last = recent.slice(-SWEEP_RECENT_PAGES).reduce((a, b) => a + b, 0);
+  return last < SWEEP_RECENT_PAGES * SWEEP_MIN_NEW_PER_PAGE;
+}
+
+/** The listed users, and those a sweep page already proved active: two reads per shard. */
+async function sweepSets(run) {
+  const listed = new Set();
+  const proven = new Set();
+  for (let s = 0; s < SHARDS; s++) {
+    for (const id of Object.keys(await getShardUsers(run, s))) listed.add(id);
+    for (const id of Object.keys(await getShardActive(run, s))) if (listed.has(id)) proven.add(id);
+  }
+  return { listed, proven };
+}
+
+async function doIssues(state, limit) {
   const t0 = now();
   let token = state.issueToken ?? null;
   let pages = state.issuePages ?? 0;
   let scanned = state.issuesScanned ?? 0;
+  let recent = [...(state.sweepRecent ?? [])];
   let done = false;
   let truncated = false;
   const active = new Set();
+  const { listed, proven } = await sweepSets(state.run);
 
   let paused = null;
   for (let i = 0; i < SLICE.issuePages && !overBudget(t0); i++) {
     let page;
     try {
-      page = await fetchActivityPage(state.days, token, ISSUE_PAGE);
+      page = await fetchActivityPage(state.days, token, ISSUE_PAGE, limit);
     } catch (err) {
-      if (err.rateLimited) {
+      if (err.rateLimited || mustWait(err)) {
         paused = err;
+        break;
+      }
+      // A page token Jira no longer accepts (a long wait for the hourly
+      // limit can outlast it) ends the sweep: everyone it did not prove
+      // active is checked one by one, so the list is not affected.
+      if (err.status === 400 && token) {
+        done = true;
         break;
       }
       throw err;
     }
-    for (const id of Object.keys(page.activity)) active.add(id);
+    let fresh = 0;
+    for (const id of Object.keys(page.activity)) {
+      active.add(id);
+      if (listed.has(id) && !proven.has(id)) {
+        proven.add(id);
+        fresh += 1;
+      }
+    }
+    recent = [...recent, fresh].slice(-SWEEP_RECENT_PAGES);
     scanned += page.count;
     pages += 1;
     token = page.nextPageToken;
@@ -368,6 +485,10 @@ async function doIssues(state) {
       truncated = true;
       break;
     }
+    if (sweepNoLongerPays(recent, listed.size - proven.size)) {
+      done = true;
+      break;
+    }
   }
 
   if (active.size) await markActive(state.run, [...active]);
@@ -376,6 +497,7 @@ async function doIssues(state) {
     issueToken: token,
     issuePages: pages,
     issuesScanned: scanned,
+    sweepRecent: recent,
     sweepTruncated: Boolean(state.sweepTruncated) || truncated,
     phase: done ? 'verify' : 'issues',
     ...(done ? { verifyShard: 0, verifyIndex: 0, verified: 0, dormantFound: 0, unchecked: 0 } : {}),
@@ -393,38 +515,49 @@ async function doIssues(state) {
  * null when Jira would not say; the reclaim step reads the groups again, live
  * and as the admin, and asks Jira whether the person is an administrator.
  */
-async function readAdminGroups(accountId) {
+async function readAdminGroups(accountId, limit) {
+  const path = route`/rest/api/3/user/groups?accountId=${accountId}`;
+  room(limit, USER_GROUPS_MOST);
   let res;
   try {
-    res = await api
-      .asApp()
-      .requestJira(route`/rest/api/3/user/groups?accountId=${accountId}`, { headers: { Accept: 'application/json' } });
+    res = await api.asApp().requestJira(path, { headers: { Accept: 'application/json' } });
   } catch (err) {
     err.retryable = true;
     throw err;
   }
-  if (res.status === 429) {
-    const err = new Error('Rate limited by Jira');
-    err.rateLimited = true;
-    err.retryAfter = Math.max(1, Number(res.headers.get('Retry-After')) || 5);
-    throw err;
-  }
+  // The hourly limit throws QuotaError; a short 429 the rateLimited error.
+  answer(res, limit);
   if (res.status >= 500) {
+    limit?.add(1);
     const err = new Error(`Jira returned ${res.status}`);
     err.retryable = true;
     throw err;
   }
-  if (!res.ok) return null;
+  if (!res.ok) {
+    limit?.add(1);
+    return null;
+  }
   const rows = (await res.json()) ?? [];
+  spend(limit, path, 'GET', rows);
   return adminGroupNames((Array.isArray(rows) ? rows : []).map((g) => g?.name));
 }
+
+/** Pure: a user's products in the order Jira lists the products, as the report has always shown them. */
+export function inRoleOrder(products, roles) {
+  const order = (roles ?? []).map((r) => r.name);
+  const at = (p) => (order.includes(p) ? order.indexOf(p) : order.length);
+  return [...(products ?? [])].sort((a, b) => at(a) - at(b));
+}
+
+/** The most one candidate can cost: every probe, and their groups. */
+const CANDIDATE_MOST = VERIFY_MOST + USER_GROUPS_MOST;
 
 /**
  * For every user the sweep could not vouch for, ask Jira directly. This is
  * exhaustive across all issues, so it is correct even when the sweep was
  * truncated — the sweep only decides how much verification is needed.
  */
-async function doVerify(state) {
+async function doVerify(state, limit) {
   const t0 = now();
   let shard = state.verifyShard ?? 0;
   let index = state.verifyIndex ?? 0;
@@ -440,9 +573,9 @@ async function doVerify(state) {
   // message, rather than end with a list of people who were not checked.
   if (!state.queryChecked && state.startedBy) {
     try {
-      await wasActiveWithin(state.startedBy, state.days);
+      await wasActiveWithin(state.startedBy, state.days, limit);
     } catch (err) {
-      if (err.rateLimited) return pause(state, {}, err);
+      if (err.rateLimited || mustWait(err)) return pause(state, {}, err);
       if (err.status !== 400) throw err;
       await fail(state, err.message);
       return true;
@@ -465,11 +598,17 @@ async function doVerify(state) {
       let result;
       let adminGroups = null;
       try {
-        result = await verifyCandidate(accountId, state.days);
-        if (!result.active) adminGroups = await readAdminGroups(accountId);
+        // Room for everything this person can cost before the first probe,
+        // so the share never stops a check half way: when it runs out, the
+        // next person waits whole and nothing is read twice.
+        room(limit, CANDIDATE_MOST);
+        result = await verifyCandidate(accountId, state.days, limit);
+        if (!result.active) adminGroups = await readAdminGroups(accountId, limit);
       } catch (err) {
-        if (err.rateLimited) {
-          paused = err; // this user is re-verified when the slice resumes
+        if (err.rateLimited || mustWait(err)) {
+          // This user is checked again when the scan carries on. Only Jira's
+          // own refusal can come between two probes of one person.
+          paused = err;
           break;
         }
         if (err.status === 400) {
@@ -490,7 +629,7 @@ async function doVerify(state) {
         dormantFound += 1;
         dormantRows.push({
           accountId,
-          products: users[accountId].products,
+          products: inRoleOrder(users[accountId].products, state.products),
           groups: users[accountId].groups ?? [],
           ...(adminGroups?.length ? { adminGroups } : {}),
           bucket: result.bucket,

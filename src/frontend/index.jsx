@@ -38,10 +38,13 @@ import {
   fmtMoney,
   normaliseSeatCosts,
   notListedText,
+  notReached,
+  reclaimStep,
   rowNote,
   rowStatus,
   scanProgress,
   showReviewPrompt,
+  withKnownNames,
   yearlySaving,
 } from '../lib/ui.js';
 
@@ -179,10 +182,19 @@ function AuditPanel({ gate, onChanged, version }) {
   const [productFilter, setProductFilter] = useState(ALL_PRODUCTS);
   const [bandFilter, setBandFilter] = useState(ALL_BANDS);
   const [statusFilter, setStatusFilter] = useState(STATUS_FILTERS[0]);
+  // Why the last status poll had no answer (Jira busy). The page keeps what it showed.
+  const [pollNote, setPollNote] = useState(null);
 
   const refresh = useCallback(async () => {
     try {
       const res = await invoke('getStatus');
+      // A poll that could not ask Jira just now keeps the scan and the list on
+      // the page, and says why.
+      if (!res?.ok) {
+        setPollNote(res?.error ?? null);
+        return null;
+      }
+      setPollNote(null);
       setStatus(res);
       return res;
     } catch {
@@ -206,6 +218,7 @@ function AuditPanel({ gate, onChanged, version }) {
     refresh();
     invoke('getSettings')
       .then((res) => {
+        if (!res?.ok) return;
         setReviewHidden(Boolean(res?.settings?.reviewPromptHiddenAt));
         applyCosts(res?.settings?.seatCosts ?? {});
       })
@@ -217,18 +230,32 @@ function AuditPanel({ gate, onChanged, version }) {
   const running = state?.status === 'running';
   const stale = Boolean(status?.stale);
 
+  // Every 15 seconds while a scan runs. The poll reads only the app's storage.
   useEffect(() => {
     if (!running) return undefined;
-    const id = setInterval(refresh, 3000);
+    const id = setInterval(refresh, 15000);
     return () => clearInterval(id);
   }, [running, refresh]);
 
   // The whole list loads at once, so search, filters and "select all" cover
-  // every inactive user, not just one page.
-  const loadAll = useCallback(async () => {
+  // every inactive user, not just one page. After a reclaim or an undo the
+  // list is read again without names (2 points a person in Jira's hourly
+  // limit), and the names the page already has are kept.
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const loadAll = useCallback(async ({ keepNames = false } = {}) => {
     try {
-      const res = await invoke('getAllRows');
-      setRows(res?.rows ?? []);
+      let res = await invoke('getAllRows', keepNames ? { names: false } : {});
+      let fresh = res?.ok ? (keepNames ? withKnownNames(res.rows, rowsRef.current) : res.rows ?? []) : null;
+      if (res?.ok && fresh === null) {
+        res = await invoke('getAllRows');
+        fresh = res?.ok ? (res.rows ?? []) : null;
+      }
+      if (!res?.ok) {
+        setMessage(res?.error ?? 'Could not load the list.');
+        return;
+      }
+      setRows(fresh);
       setRowsLimit(res?.limit ?? null);
       setNotListedCount(res?.notListed ?? 0);
     } catch (err) {
@@ -249,7 +276,7 @@ function AuditPanel({ gate, onChanged, version }) {
   useEffect(() => {
     if (version === seenVersion) return;
     setSeenVersion(version);
-    if (generatedAt && !running) loadAll();
+    if (generatedAt && !running) loadAll({ keepNames: true });
   }, [version, seenVersion, generatedAt, running, loadAll]);
 
   const start = async () => {
@@ -272,6 +299,10 @@ function AuditPanel({ gate, onChanged, version }) {
   const savePrices = async () => {
     try {
       const res = await invoke('saveSettings', { seatCosts: prices });
+      if (!res?.ok) {
+        setMessage(res?.error ?? 'Could not save the seat prices. Try again.');
+        return;
+      }
       applyCosts(res?.settings?.seatCosts ?? {});
     } catch {
       setMessage('Could not save the seat prices. Try again.');
@@ -289,7 +320,10 @@ function AuditPanel({ gate, onChanged, version }) {
   const protect = async (u, on) => {
     try {
       const res = await invoke('setProtected', { accountId: u.accountId, protected: on });
-      if (!res?.ok) throw new Error(res?.error);
+      if (!res?.ok) {
+        setMessage(res?.busy ? res.error : 'Could not update the protected list. Try again.');
+        return;
+      }
       toggle(u.accountId, false);
       setRows((prev) => prev.map((r) => (r.accountId === u.accountId ? { ...r, isProtected: on } : r)));
     } catch {
@@ -331,7 +365,13 @@ function AuditPanel({ gate, onChanged, version }) {
   // dialog closes; a ref says so at once, where state would say so too late.
   const reclaiming = useRef(false);
 
-  /** Reclaim in small batches; read Atlassian's seat counts before and after. */
+  /**
+   * Reclaim in small batches; read Atlassian's seat counts before and after.
+   * When Jira's hourly limit for the app is used up (or this site's share of
+   * it), the run ends at once: nobody is left half way, every person not
+   * reached gets a line saying nothing was changed and when to try again, and
+   * nothing is slept on or sent again.
+   */
   const runReclaim = async () => {
     if (reclaiming.current) return;
     reclaiming.current = true;
@@ -345,31 +385,29 @@ function AuditPanel({ gate, onChanged, version }) {
     const results = [];
     let before = null;
     let after = null;
+    let stop = null;
     try {
       try {
         before = await invoke('getSeatCounts');
+        // The hourly limit is already used up: the run does not start.
+        if (before?.stop) stop = before.stop;
+        if (!before?.ok) before = null;
       } catch {
         /* the counts are a bonus; the reclaim does not depend on them */
       }
-      while (queue.length) {
+      while (queue.length && !stop) {
         const batch = queue.splice(0, BATCH);
         setProgress({ done: total - queue.length - batch.length, total });
         try {
           const res = await invoke('reclaim', { accountIds: batch });
-          if (!res?.ok) {
-            results.push(...batch.map((accountId) => ({ accountId, ok: false, error: res?.error })));
-            if (res?.unlicensed || res?.forbidden) break;
-            continue;
-          }
-          for (const r of res.results ?? []) {
-            // Jira asked for a pause before anything changed for this person:
-            // they go back in the queue, at most twice.
-            if (r.retry && (tries[r.accountId] = (tries[r.accountId] ?? 0) + 1) <= 2) queue.push(r.accountId);
-            else results.push(r);
-          }
-          if (res.retryAfter) {
+          const step = reclaimStep(res, batch, tries);
+          results.push(...step.results);
+          queue.push(...step.again);
+          if (step.stop) stop = step.stop;
+          if (step.end) break;
+          if (step.waitMs && !step.stop) {
             setProgress({ done: total - queue.length, total, waiting: true });
-            await sleep(Math.min(60, Number(res.retryAfter) || 5) * 1000);
+            await sleep(step.waitMs);
           }
         } catch {
           // No answer: the groups may well have been left. History is the truth.
@@ -383,15 +421,18 @@ function AuditPanel({ gate, onChanged, version }) {
           );
         }
       }
+      // Everyone the run did not get to: one line each, never dropped.
+      if (stop) results.push(...queue.splice(0).map((accountId) => notReached(accountId, stop)));
       try {
         after = await invoke('getSeatCounts');
+        if (!after?.ok) after = null;
       } catch {
         /* see above */
       }
       setProgress(null);
       setSelected(new Set());
-      setOutcome({ results: results.map((r) => ({ ...r, displayName: r.displayName ?? names[r.accountId] ?? r.accountId })), before, after });
-      await loadAll();
+      setOutcome({ results: results.map((r) => ({ ...r, displayName: r.displayName ?? names[r.accountId] ?? r.accountId })), before, after, stop });
+      await loadAll({ keepNames: true });
       onChanged?.();
     } finally {
       setProgress(null);
@@ -422,7 +463,10 @@ function AuditPanel({ gate, onChanged, version }) {
             appearance="subtle"
             onClick={() =>
               invoke('cancelScan')
-                .then(refresh)
+                .then((res) => {
+                  if (!res?.ok) setMessage(res?.error ?? 'Could not cancel the scan. Try again.');
+                  return refresh();
+                })
                 .catch(() => setMessage('Could not cancel the scan. It will stop on its own.'))
             }
           >
@@ -442,12 +486,15 @@ function AuditPanel({ gate, onChanged, version }) {
           <ProgressBar ariaLabel="Scan progress" value={scan.value} isIndeterminate={scan.indeterminate} />
           <Text>
             {phaseText(state)}.{' '}
-            {state?.paused
-              ? 'The scan is paused. It continues while this page is open.'
-              : state?.pauses
-                ? 'This is a long scan. It pauses now and then and continues while this page is open, so keep the page open.'
-                : 'You can leave this page. The scan continues.'}
+            {status?.waitText
+              ? status.waitText
+              : state?.paused
+                ? 'The scan is paused. It continues while this page is open.'
+                : state?.pauses
+                  ? 'This is a long scan. It pauses now and then and continues while this page is open, so keep the page open.'
+                  : 'You can leave this page. The scan continues.'}
           </Text>
+          {pollNote && <Text size="small">{pollNote}</Text>}
         </Stack>
       )}
 
@@ -809,12 +856,13 @@ function AuditPanel({ gate, onChanged, version }) {
 
 /** What a reclaim run did, with Atlassian's own counts before and after. */
 function Outcome({ outcome }) {
-  const { results, before, after } = outcome;
+  const { results, before, after, stop } = outcome;
   const done = results.filter((r) => r.ok);
   const partial = results.filter((r) => !r.ok && r.partial);
   const unknown = results.filter((r) => !r.ok && r.unknown);
   const skipped = results.filter((r) => !r.ok && r.skipped);
-  const failed = results.filter((r) => !r.ok && !r.skipped && !r.partial && !r.unknown);
+  const notProcessed = results.filter((r) => !r.ok && r.notProcessed && !r.partial);
+  const failed = results.filter((r) => !r.ok && !r.skipped && !r.partial && !r.unknown && !r.notProcessed);
   const counts =
     before?.products && after?.products
       ? before.products.map((p) => ({
@@ -827,10 +875,16 @@ function Outcome({ outcome }) {
 
   return (
     <SectionMessage
-      appearance={failed.length || partial.length || unknown.length ? 'warning' : 'success'}
+      appearance={failed.length || partial.length || unknown.length || notProcessed.length ? 'warning' : 'success'}
       title={`Reclaimed seats for ${done.length} of ${results.length} ${results.length === 1 ? 'user' : 'users'}`}
     >
       <Stack space="space.100">
+        {stop && notProcessed.length > 0 && (
+          <Text>
+            The run stopped before {notProcessed.length} {notProcessed.length === 1 ? 'user' : 'users'}. Nothing was
+            changed for {notProcessed.length === 1 ? 'that user' : 'them'}.
+          </Text>
+        )}
         {changed.length > 0 && (
           <Text>
             Atlassian now counts: {changed.map((c) => `${c.name} ${c.before} → ${c.after}`).join(' · ')}
@@ -857,6 +911,11 @@ function Outcome({ outcome }) {
         {failed.map((r) => (
           <Text key={r.accountId}>
             Not done for {r.displayName ?? r.accountId}: {r.error}
+          </Text>
+        ))}
+        {notProcessed.map((r) => (
+          <Text key={r.accountId}>
+            {r.displayName ?? r.accountId}: {r.error}
           </Text>
         ))}
         {done.length > 0 && <Text>Every change is in the History tab, where you can undo it.</Text>}
@@ -886,6 +945,11 @@ function HistoryPanel({ version, onChanged }) {
   const load = useCallback(async (p) => {
     try {
       const res = await invoke('getHistory', { page: p });
+      // Jira could not be asked just now: keep what the tab shows, and say so.
+      if (res?.busy) {
+        setMessage(res.error);
+        return;
+      }
       setData(res);
       setPage(p);
     } catch (err) {
@@ -1019,16 +1083,20 @@ const App = () => {
   const bump = () => setVersion((v) => v + 1);
   const [access, setAccess] = useState(null);
 
+  // One cheap call up front tells us whether this person may use the app.
+  const askAccess = useCallback(() => {
+    invoke('getStatus')
+      .then(setAccess)
+      .catch(() => setAccess({}));
+  }, []);
+
   useEffect(() => {
     view
       .getContext()
       .then(setCtx)
       .catch(() => setCtx({}));
-    // One cheap call up front tells us whether this person may use the app.
-    invoke('getStatus')
-      .then(setAccess)
-      .catch(() => setAccess({}));
-  }, []);
+    askAccess();
+  }, [askAccess]);
 
   const gate = licenseGate(ctx?.license, ctx?.environmentType);
   const trialEnds =
@@ -1040,6 +1108,21 @@ const App = () => {
     return (
       <SectionMessage appearance="error" title="Access denied">
         <Text>{access.error}</Text>
+      </SectionMessage>
+    );
+  }
+
+  // Jira could not be asked whether this person is an administrator just now
+  // (its hourly limit for the app, or a short "slow down"). Not a refusal.
+  if (access?.busy) {
+    return (
+      <SectionMessage appearance="warning" title="Jira is busy">
+        <Stack space="space.100">
+          <Text>{access.error}</Text>
+          <Box>
+            <Button onClick={askAccess}>Try again</Button>
+          </Box>
+        </Stack>
       </SectionMessage>
     );
   }

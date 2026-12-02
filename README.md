@@ -20,6 +20,13 @@ activity. Being named as reporter is not activity unless the same person created
 The sweep cannot be relied on by itself: Jira's search returns only the newest part of an
 issue's comments and history. That is why nobody is listed on the sweep's word.
 
+The sweep is kept only while it pays in Jira's points. A page of 50 issues costs 51 points;
+each person it proves active is spared the per-user query, which costs 2. So a page pays
+while it proves about 25 people not seen before. The sweep stops once the last 3 pages
+together proved fewer than 60 new listed users (20 a page), once every listed user is
+proven active, at the end of the issues, or at 400 pages. Where it stops never changes the
+list: everyone it did not prove active gets the per-user query.
+
 If Jira rejects the per-user query (400) it is asked once more without the work log
 clause. If it is rejected again the person is "not checked": counted, named in a warning,
 left off the list, and so never reclaimed. The query is tried first for the person who
@@ -42,6 +49,9 @@ every group that grants a product frees that seat at once (proved on the demo si
 | Write the History entry before the first group is left; keep every entry, with no limit (the weekly personal data report removes only entries about closed accounts) | `saveEntry`, `addToIndex` |
 | Log exactly which groups were left; undo rejoins exactly those | `saveEntry`, `undo` |
 | Group changes run as the signed-in admin (`asUser`), never as the app | `src/lib/reclaim.js` |
+| Plan only from Jira's live answer on which group grants which product (read at most once a minute). If it cannot be read, nobody in the batch is changed; the scan's old map is not used | `liveGroupsMeta` |
+| A failed read (the hourly limit included) never counts as "inactive" and never removes anyone | `reclaim` resolver |
+| Never start a person without room in the hour for all their reads and all their group changes; stop the run when Jira's hourly limit is used up, with a line for each person not reached | `reclaim` resolver, `room` |
 
 The name rule is wide on purpose. It also matches `badminton-club`. For an app that removes
 access, a wrong "can't reclaim" is the safe mistake.
@@ -108,9 +118,13 @@ report is done in one run.
 
 `report:meta` (totals, products, groups, fixed warnings), History's index (`log:index`,
 `log:index:{n}`, `log:index:meta`: entry IDs and counts only), `action:started` (when a
-reclaim or an undo last started) and `settings` (seat prices, the day the review request
-was closed) hold no account ID. Names and emails are never stored, so an account whose
-profile changed needs nothing.
+reclaim or an undo last started), `settings` (seat prices, the day the review request
+was closed), `reclaim:roles` (which group grants which product, as a reclaim last read it,
+and when), `hourly-limit:spent` (points this site spent this clock hour; no personal data)
+and `hourly-limit:admin:<hash>` (an administrator check that passed, kept two minutes; the
+key is a hash and the account ID is not stored) hold no account ID. The report does not
+walk the last three. Names and emails are never stored, so an account whose profile changed
+needs nothing.
 
 **What is erased for a closed account.**
 
@@ -161,6 +175,68 @@ function is allowed 300) and then queues the next. Forge stops a chain after 1,0
 events. If a push is refused, for that or any other reason, the scan is marked paused with
 its cursor saved, and the page's status poll queues the next slice. A paused scan continues
 while the page is open.
+
+## Jira's hourly limit
+
+Atlassian gives the app 65,000 points an hour for all sites together. A request from the
+app's backend costs 1 point, plus 1 per object returned, plus 2 per user, group, role or
+permission; a group change costs 1. When the pool is empty Jira refuses every request (429)
+until the next full hour (UTC). The app's rules for it are in `src/lib/hourly-limit.js` (the
+shared kit, copied unchanged) and `src/lib/limit.js`.
+
+**Share per site per clock hour.** A scan and a reclaim run share 20,000 points (the page
+never runs both at once); everything together stays under 24,000, so three sites can scan
+or reclaim in the same hour. Page reads (the administrator check, names, seat counts) and
+undo are counted but never held back by the share. Nothing reads Jira by itself: the hourly
+personal data report makes no Jira call.
+
+**What a scan costs.** Assumed: 90% of users active, each user in 3 groups and in 1 or 2
+product access groups, 3 products.
+
+    products 7 + members 2 a membership + the sweep and the active users 1 to 2.6 each
+    + 150 (the last three sweep pages) + 11 for each inactive user (probes and their groups)
+
+| Site | Users | One scan | Clock hours at 20,000 an hour |
+| --- | --- | --- | --- |
+| Small | 100 | about 560 to 910 | under 1 |
+| Medium | 1,000 | about 4,200 to 7,600 | under 1 |
+| Large | 10,000 | about 40,000 to 74,000 | 2 to 4, one more if it starts late in an hour |
+
+The sweep counts only the issues of each page. If Atlassian also counts the comments, history
+and work logs inside each issue (its pages do not say), a sweep page costs far more.
+
+**What a reclaim run costs.** About 11 to 12 points a person (the live activity check 1, their
+groups 7, the administrator question 1, 1 or 2 group changes, and the administrator check of
+each batch of 3), plus 14 for the seat counts before and after, plus 7 a minute for which group
+grants which product. 10% of users: small 10 people about 140, medium 100 about 1,200, large
+1,000 about 12,000. Names are not looked up again after a run or an undo.
+
+**A scan that reaches the limit** (Jira refuses with its hourly reason, or the site's share is
+used) saves what it read and its place, records `wait: { until, why }` and wakes itself with a
+queue event at most 15 minutes ahead, again and again until the time has passed. A wake-up
+before then asks Jira nothing. It then carries on from its place; it never starts again from
+zero and is never shown as stuck while it waits. The page says "Jira's hourly limit for this
+app is used up. The scan carries on by itself in about N minutes; nothing is lost and you can
+leave this page." (or that the site has used its share). Cancel stays. A short "slow down" 429
+is still retried after the wait Jira asks for.
+
+**A reclaim run that reaches the limit** stops cleanly. Before each batch and each person the
+app checks there is room for everything that person can cost, and before the first group
+change it checks again for every change that person needs, so the share never leaves anyone
+half way. When the site's count or Jira says the limit is used up (or nearly so), the run ends
+at once: nothing is slept on or sent again, and every person not reached gets the line "Not
+processed: Jira's hourly limit for this app is used up. Nothing was changed for this person.
+Try again in about N minutes." Only Jira's own refusal between two group changes of one person
+can leave that person partly reclaimed; History then records "Partly reclaimed", group by
+group, and the group not left says why. The run can be started again once the hour has turned.
+
+**The administrator check.** A 429 on it means "Jira could not be asked just now", never "not an
+administrator": the page says "Jira's hourly limit for this app is used up. Try again in about
+N minutes." (or "Jira asked the app to slow down. Try again in a minute."), never "Access
+denied". A check that passed is remembered for two minutes and used only by calls that only
+read (status, the list, settings, History, seat counts, the Rovo agent). Reclaim, undo,
+protect, prices and starting or cancelling a scan ask Jira every time. The page polls the
+status every 15 seconds, from storage only.
 
 ## Commands
 

@@ -1,4 +1,6 @@
 import api, { route } from '@forge/api';
+import { spend, mustWait } from './hourly-limit.js';
+import { answer, refusalOf, groupStoppedMessage, groupNotBackMessage } from './limit.js';
 
 /**
  * Reclaiming a seat means taking the user out of every group that gives them
@@ -197,23 +199,30 @@ async function bodyOf(res) {
   }
 }
 
-const retryAfterOf = (res) => Math.max(1, Number(res.headers?.get?.('Retry-After')) || 5);
+// The most each call below can cost, in Atlassian's points (1 for the request,
+// 2 for each group or permission in the answer; a write costs 1).
+/** A person's groups: 50 groups is more than almost anyone is in. */
+export const USER_GROUPS_MOST = 1 + 2 * 50;
+/** The administrator question: one permission in the answer. */
+export const ADMINISTER_MOST = 1 + 2 * 1;
+/** One group change. */
+export const GROUP_CHANGE_POINTS = 1;
 
-function rateLimited(res) {
-  const err = new Error('Rate limited by Jira');
-  err.rateLimited = true;
-  err.retryAfter = retryAfterOf(res);
-  return err;
-}
-
-/** The user's groups right now, read as the admin: [{ groupId, name }]. Throws with a clear message. */
-export async function fetchUserGroups(accountId) {
-  const res = await api
-    .asUser()
-    .requestJira(route`/rest/api/3/user/groups?accountId=${accountId}`, { headers: JSON_HEADERS });
-  if (res.status === 429) throw rateLimited(res);
-  if (!res.ok) throw new Error(explainChange(res.status, await bodyOf(res)));
+/**
+ * The user's groups right now, read as the admin: [{ groupId, name }]. Throws
+ * with a clear message; Jira's hourly refusal throws QuotaError and a short
+ * "slow down" the rateLimited error, so the caller changes nothing.
+ */
+export async function fetchUserGroups(accountId, limit = null) {
+  const path = route`/rest/api/3/user/groups?accountId=${accountId}`;
+  const res = await api.asUser().requestJira(path, { headers: JSON_HEADERS });
+  answer(res, limit);
+  if (!res.ok) {
+    limit?.add(1);
+    throw new Error(explainChange(res.status, await bodyOf(res)));
+  }
   const rows = (await res.json()) ?? [];
+  spend(limit, path, 'GET', rows);
   return rows.filter((g) => g?.groupId).map((g) => ({ groupId: g.groupId, name: g.name ?? g.groupId }));
 }
 
@@ -221,12 +230,14 @@ export async function fetchUserGroups(accountId) {
  * Does this person hold the Administer Jira permission? Asked of Jira as the
  * signed-in admin (Jira lets an admin check another user). true | false, or
  * null when Jira gave no clear answer; the caller must then leave the person
- * alone. A rate limit is thrown, so the caller can wait and try again.
+ * alone. A rate limit (short, or the hourly limit) is thrown, so the caller
+ * changes nothing for this person.
  */
-export async function hasAdminister(accountId) {
+export async function hasAdminister(accountId, limit = null) {
+  const path = route`/rest/api/3/permissions/check`;
   let res;
   try {
-    res = await api.asUser().requestJira(route`/rest/api/3/permissions/check`, {
+    res = await api.asUser().requestJira(path, {
       method: 'POST',
       headers: JSON_HEADERS,
       body: JSON.stringify({ accountId, globalPermissions: ['ADMINISTER'] }),
@@ -234,9 +245,10 @@ export async function hasAdminister(accountId) {
   } catch {
     return null;
   }
-  if (res.status === 429) throw rateLimited(res);
-  if (!res.ok) return null;
+  answer(res, limit);
   const body = await bodyOf(res);
+  spend(limit, path, 'POST', res.ok ? body : null);
+  if (!res.ok) return null;
   if (!Array.isArray(body?.globalPermissions)) return null;
   return body.globalPermissions.includes('ADMINISTER');
 }
@@ -244,33 +256,47 @@ export async function hasAdminister(accountId) {
 /**
  * Remove one user from the planned groups. Returns per-group results. When
  * Jira asks for a pause (429) the remaining groups are not tried; each is
- * returned as not done, with `rateLimited` and the wait Jira asked for.
+ * returned as not done: with `rateLimited` and the wait Jira asked for, or,
+ * when the refusal is Jira's hourly limit, with `quota` and when it ends (it
+ * is not tried again in place; the page stops the run). The caller checks
+ * there is room for every change before the first one.
  */
-export async function removeFromGroups(accountId, groups) {
+export async function removeFromGroups(accountId, groups, limit = null) {
   const results = [];
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i];
+    const path = route`/rest/api/3/group/user?groupId=${g.groupId}&accountId=${accountId}`;
     let res;
     try {
       res = await api
         .asUser()
-        .requestJira(route`/rest/api/3/group/user?groupId=${g.groupId}&accountId=${accountId}`, {
+        .requestJira(path, {
           method: 'DELETE',
           headers: JSON_HEADERS,
         });
     } catch {
       // No response at all. The removal may have happened, so it is recorded
       // as unknown: undo re-adds it, and the admin is told to check.
+      limit?.add(GROUP_CHANGE_POINTS);
       results.push({ groupId: g.groupId, name: g.name, products: g.products, ok: false, unknown: true, error: NO_REPLY_MESSAGE });
       continue;
     }
-    if (res.status === 429) {
-      const retryAfter = retryAfterOf(res);
+    const refusal = res.status === 429 ? refusalOf(res, limit) : null;
+    if (mustWait(refusal)) {
+      for (const rest of groups.slice(i)) {
+        results.push({ groupId: rest.groupId, name: rest.name, products: rest.products, ok: false, quota: true, until: refusal.until, error: groupStoppedMessage(refusal.waitMs) });
+      }
+      break;
+    }
+    if (refusal) {
+      const retryAfter = refusal.retryAfter;
       for (const rest of groups.slice(i)) {
         results.push({ groupId: rest.groupId, name: rest.name, products: rest.products, ok: false, rateLimited: true, retryAfter, error: RATE_LIMITED_MESSAGE });
       }
       break;
     }
+    answer(res, limit);
+    spend(limit, path, 'DELETE');
     const ok = res.ok;
     const body = ok ? null : await bodyOf(res);
     results.push({
@@ -285,22 +311,40 @@ export async function removeFromGroups(accountId, groups) {
   return results;
 }
 
-/** Put one user back in the groups a reclaim removed. Returns per-group results. */
-export async function addToGroups(accountId, groups) {
+/**
+ * Put one user back in the groups a reclaim removed. Returns per-group
+ * results. When Jira refuses for its hourly limit, the remaining groups are
+ * not tried: each says so, and Undo can be pressed again once the hour turns.
+ */
+export async function addToGroups(accountId, groups, limit = null) {
   const results = [];
-  for (const g of groups) {
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    const path = route`/rest/api/3/group/user?groupId=${g.groupId}`;
     let res;
     try {
       res = await api
         .asUser()
-        .requestJira(route`/rest/api/3/group/user?groupId=${g.groupId}`, {
+        .requestJira(path, {
           method: 'POST',
           headers: JSON_HEADERS,
           body: JSON.stringify({ accountId }),
         });
     } catch {
+      limit?.add(GROUP_CHANGE_POINTS);
       results.push({ groupId: g.groupId, name: g.name, ok: false, unknown: true, error: NO_REPLY_MESSAGE });
       continue;
+    }
+    const refusal = res.status === 429 ? refusalOf(res, limit) : null;
+    if (mustWait(refusal)) {
+      for (const rest of groups.slice(i)) {
+        results.push({ groupId: rest.groupId, name: rest.name, ok: false, quota: true, error: groupNotBackMessage(refusal.waitMs) });
+      }
+      break;
+    }
+    if (!refusal) {
+      answer(res, limit);
+      spend(limit, path, 'POST');
     }
     const body = res.ok ? null : await bodyOf(res);
     const ok = res.ok || alreadyMember(res.status, body);

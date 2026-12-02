@@ -12,10 +12,14 @@ export const STALE_AFTER_MS = 20 * 60 * 1000;
 export const normaliseDays = (value) =>
   ALLOWED_DAYS.includes(Number(value)) ? Number(value) : DEFAULT_DAYS;
 
-/** A running scan whose cursor has not moved in a long time is stuck. */
+/**
+ * A running scan whose cursor has not moved in a long time is stuck. A scan
+ * waiting for Jira's hourly limit (`wait.until`) is not: it is counted from
+ * the end of its wait, and only then can it be stuck.
+ */
 export const isStale = (state, at = Date.now()) =>
   state?.status === 'running' &&
-  at - Date.parse(state.updatedAt ?? state.startedAt ?? 0) > STALE_AFTER_MS;
+  at - Math.max(Date.parse(state.updatedAt ?? state.startedAt ?? 0), Number(state.wait?.until) || 0) > STALE_AFTER_MS;
 
 /**
  * Paid-app gate. Licensing only applies to PRODUCTION installs — development

@@ -1,4 +1,6 @@
 import api, { route } from '@forge/api';
+import { spend } from './hourly-limit.js';
+import { room, answer } from './limit.js';
 
 /**
  * Every Jira read the app makes, and every rule about what counts as
@@ -49,7 +51,15 @@ export function explain(status, body) {
   return `Jira returned ${status}.${detail}`;
 }
 
-async function getJson(path) {
+/**
+ * Every read as the app. `limit` is the count of the work it belongs to (see
+ * lib/limit.js): before the request it must have room for `most` points, the
+ * most the request can cost; after it, the answer is counted. Jira's hourly
+ * refusal throws QuotaError and is never retried here; a short "slow down"
+ * 429 throws the rateLimited error, as before.
+ */
+async function getJson(path, limit = null, most = 1) {
+  room(limit, most);
   let res;
   try {
     res = await api.asApp().requestJira(path, { headers: HEADERS });
@@ -59,13 +69,9 @@ async function getJson(path) {
     throw err;
   }
 
-  if (res.status === 429) {
-    const err = new Error('Rate limited by Jira');
-    err.rateLimited = true;
-    err.retryAfter = Math.max(1, Number(res.headers.get('Retry-After')) || 5);
-    throw err;
-  }
+  answer(res, limit);
   if (!res.ok) {
+    limit?.add(1);
     let body = null;
     try {
       body = await res.json();
@@ -78,8 +84,19 @@ async function getJson(path) {
     err.retryable = res.status >= 500;
     throw err;
   }
-  return res.json();
+  const data = await res.json();
+  spend(limit, path, 'GET', data);
+  return data;
 }
+
+// The most each read can cost, in Atlassian's points: 1 for the request, 1
+// for each object in the answer, 2 for each user, group, role or permission.
+/** Jira's products: a handful; 20 roles is far more than any site has. */
+export const ROLES_MOST = 1 + 2 * 20;
+/** One per-user JQL probe: one work item at most. */
+export const PROBE_MOST = 1 + 1;
+/** A probe and its one retry without the work log clause. */
+export const ACTIVITY_MOST = 2 * PROBE_MOST;
 
 // ---------------------------------------------------------------------------
 // Who holds a seat
@@ -105,8 +122,8 @@ export function normaliseRoles(rows) {
     .filter((r) => r.groups.length > 0);
 }
 
-export const fetchApplicationRoles = async () =>
-  normaliseRoles(await getJson(route`/rest/api/3/applicationrole`));
+export const fetchApplicationRoles = async (limit = null) =>
+  normaliseRoles(await getJson(route`/rest/api/3/applicationrole`, limit, ROLES_MOST));
 
 /**
  * Pure: raw user rows -> seat-consuming accounts.
@@ -124,13 +141,15 @@ export function filterLicensedUsers(batch) {
 
 const BULK_PAGE = 100; // /user/bulk accepts up to 200 IDs; 100 keeps URLs short
 const BULK_CONCURRENCY = 5;
+const BULK_MOST = 1 + 2 * BULK_PAGE;
 
 /**
  * Resolve display names and emails for account IDs at read time. The result
  * always reflects current profiles and privacy settings, and it means the
  * report at rest contains account IDs and dormancy bands, nothing else.
+ * 2 points a person, counted on `limit` (a screen count).
  */
-export async function fetchUsersBulk(accountIds) {
+export async function fetchUsersBulk(accountIds, limit = null) {
   const ids = [...new Set((accountIds ?? []).filter(Boolean))];
   const chunks = [];
   for (let i = 0; i < ids.length; i += BULK_PAGE) chunks.push(ids.slice(i, i + BULK_PAGE));
@@ -139,7 +158,7 @@ export async function fetchUsersBulk(accountIds) {
     const params = new URLSearchParams();
     for (const id of chunk) params.append('accountId', id);
     params.set('maxResults', String(BULK_PAGE));
-    const body = await getJson(route`/rest/api/3/user/bulk?${params}`);
+    const body = await getJson(route`/rest/api/3/user/bulk?${params}`, limit, BULK_MOST);
     for (const u of body?.values ?? []) {
       if (u?.accountId) {
         out[u.accountId] = {
@@ -156,11 +175,12 @@ export async function fetchUsersBulk(accountIds) {
 }
 
 const GROUP_PAGE = 50; // hard API maximum for /group/member
+export const MEMBER_PAGE_MOST = 1 + 2 * GROUP_PAGE;
 
 /** One page of a licensing group's members. */
-export async function fetchGroupMemberPage(groupId, startAt) {
+export async function fetchGroupMemberPage(groupId, startAt, limit = null) {
   const params = searchParams({ groupId, startAt, maxResults: GROUP_PAGE });
-  const body = await getJson(route`/rest/api/3/group/member?${params}`);
+  const body = await getJson(route`/rest/api/3/group/member?${params}`, limit, MEMBER_PAGE_MOST);
   const values = body?.values ?? [];
   return {
     users: filterLicensedUsers(values),
@@ -177,9 +197,9 @@ export async function fetchGroupMemberPage(groupId, startAt) {
  * unreadable. It includes Confluence-only accounts, so the report is labelled
  * accordingly rather than presented as seat-accurate.
  */
-export async function fetchDirectoryPage(startAt, pageSize) {
+export async function fetchDirectoryPage(startAt, pageSize, limit = null) {
   const params = searchParams({ startAt, maxResults: pageSize });
-  const batch = await getJson(route`/rest/api/3/users/search?${params}`);
+  const batch = await getJson(route`/rest/api/3/users/search?${params}`, limit, 1 + 2 * Number(pageSize));
   const count = Array.isArray(batch) ? batch.length : 0;
   return {
     users: filterLicensedUsers(batch),
@@ -266,8 +286,12 @@ export const windowStart = (days, at = Date.now()) => at - Number(days) * DAY_MS
 export const buildSweepJql = (days) =>
   `updated >= -${Number(days)}d ORDER BY updated DESC`;
 
-/** One page of recent issue activity. */
-export async function fetchActivityPage(days, nextPageToken, pageSize) {
+/**
+ * One page of recent issue activity: 1 point plus 1 per work item, as far as
+ * Atlassian's page says (the comments, history and work logs inside each work
+ * item are not counted; the page does not say whether they are).
+ */
+export async function fetchActivityPage(days, nextPageToken, pageSize, limit = null) {
   const params = searchParams({
     jql: buildSweepJql(days),
     maxResults: pageSize,
@@ -277,7 +301,7 @@ export async function fetchActivityPage(days, nextPageToken, pageSize) {
     includeArchivedProjects: true,
     nextPageToken,
   });
-  const body = await getJson(route`/rest/api/3/search/jql?${params}`);
+  const body = await getJson(route`/rest/api/3/search/jql?${params}`, limit, 1 + Number(pageSize));
   const issues = body?.issues ?? [];
   return {
     activity: reduceIssues(issues, windowStart(days)),
@@ -323,9 +347,9 @@ export function buildUserActivityJql(accountId, days, { worklogs = true } = {}) 
     .join(' OR ');
 }
 
-async function anyIssue(jql) {
+async function anyIssue(jql, limit) {
   const params = searchParams({ jql, maxResults: 1, fields: 'id', includeArchivedProjects: true });
-  const body = await getJson(route`/rest/api/3/search/jql?${params}`);
+  const body = await getJson(route`/rest/api/3/search/jql?${params}`, limit, PROBE_MOST);
   return (body?.issues ?? []).length > 0;
 }
 
@@ -333,15 +357,16 @@ async function anyIssue(jql) {
  * true if the user did anything in Jira within `days`, across ALL issues the
  * app can see. When Jira rejects the query (400) it is asked once more
  * without the work log clause; a second 400 is thrown to the caller, who must
- * treat the user as not checked, never as inactive.
+ * treat the user as not checked, never as inactive. Any other failure (the
+ * hourly limit included) is thrown too: it never means "inactive".
  */
-export async function wasActiveWithin(accountId, days) {
+export async function wasActiveWithin(accountId, days, limit = null) {
   try {
-    return await anyIssue(buildUserActivityJql(accountId, days));
+    return await anyIssue(buildUserActivityJql(accountId, days), limit);
   } catch (err) {
     if (err.status !== 400) throw err;
   }
-  return anyIssue(buildUserActivityJql(accountId, days, { worklogs: false }));
+  return anyIssue(buildUserActivityJql(accountId, days, { worklogs: false }), limit);
 }
 
 /**
@@ -370,14 +395,17 @@ export function classifyDormancy(days, probeResults) {
   };
 }
 
+/** The most the probes for one candidate can cost: the window and each wider probe. */
+export const VERIFY_MOST = ACTIVITY_MOST * (1 + PROBES.length);
+
 /** Runs the probes for a candidate the sweep could not vouch for. */
-export async function verifyCandidate(accountId, days) {
-  if (await wasActiveWithin(accountId, days)) return { active: true };
+export async function verifyCandidate(accountId, days, limit = null) {
+  if (await wasActiveWithin(accountId, days, limit)) return { active: true };
 
   const probeResults = {};
   for (const p of PROBES) {
     if (p <= days) continue;
-    probeResults[p] = await wasActiveWithin(accountId, p);
+    probeResults[p] = await wasActiveWithin(accountId, p, limit);
     if (probeResults[p]) break; // found the band; no need to look wider
   }
   return { active: false, ...classifyDormancy(days, probeResults) };

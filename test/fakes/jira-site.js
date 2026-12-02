@@ -83,7 +83,14 @@ export function makeSite() {
       if (p === '/rest/api/3/search/jql') {
         const jql = q.get('jql') ?? '';
         const who = jql.match(/updatedBy\("([^"]+)", "-(\d+)d"\)/);
-        if (!who) return { body: { issues: site.sweep, isLast: true } };
+        if (!who) {
+          // The activity sweep, page by page (the token is where the next page starts).
+          const size = Number(q.get('maxResults') ?? 50);
+          const start = Number(q.get('nextPageToken') ?? 0);
+          const issues = site.sweep.slice(start, start + size);
+          const more = start + size < site.sweep.length;
+          return { body: { issues, isLast: !more, ...(more ? { nextPageToken: String(start + size) } : {}) } };
+        }
         const [, accountId, days] = who;
         if (site.reject.has(accountId) || (site.rejectWorklog.has(accountId) && /worklogAuthor/.test(jql))) {
           return { status: 400, body: { errorMessages: [`The value '${accountId}' does not exist for the field 'worklogAuthor'.`] } };
@@ -114,6 +121,12 @@ export function makeSite() {
         g.members.push(body.accountId);
         site.added.push({ groupId: q.get('groupId'), accountId: body.accountId, as });
         return { status: 201, body: {} };
+      }
+      if (p === '/rest/api/3/users/search') {
+        // The site directory, for the fallback when the product groups cannot be read.
+        const startAt = Number(q.get('startAt') ?? 0);
+        const size = Number(q.get('maxResults') ?? 50);
+        return { body: Object.values(site.users).slice(startAt, startAt + size) };
       }
       if (p === '/rest/api/3/user/bulk') {
         return { body: { values: q.getAll('accountId').map((id) => site.users[id] ?? (site.admins.has(id) ? { accountId: id, displayName: 'Admin' } : null)).filter(Boolean) } };

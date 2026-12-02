@@ -115,6 +115,9 @@ const KEYS = {
   'log:latest:{s}': 'source', // the latest action on each person, for their row
   'action:started': 'none', // when a reclaim or an undo last started
   settings: 'none', // seat prices, the day the review request was closed
+  'reclaim:roles': 'none', // which group grants which product, as a reclaim last read it
+  'hourly-limit:spent': 'none', // points this site spent this clock hour (lib/hourly-limit.js)
+  'hourly-limit:admin:{id}': 'none', // an administrator check that passed, two minutes; the key is a hash
 };
 const sample = (pattern) => pattern.replace('{run}', '1762000000000').replace('{id}', '1762000000000-abc123').replace(/\{\w+\}/g, '3');
 const patternOf = (key) =>
@@ -122,9 +125,13 @@ const patternOf = (key) =>
 const covered = (key) => personal.SOURCES.some((s) => (s.key ? s.key === key : key.startsWith(s.prefix)));
 
 test('every key the app writes is listed, and each is read by a source or holds no account ID', () => {
-  // The key names in store.js are the only keys the app writes besides the report's own.
+  // The key names in store.js, and the hourly limit's two records (lib/hourly-limit.js, kept
+  // through store.js), are the only keys the app writes besides the report's own.
   const store = readFileSync(new URL('../src/lib/store.js', import.meta.url), 'utf8');
-  const defined = [...store.matchAll(/^(?:export )?const \w*(?:KEY|META|INDEX|Key)\w* = (?:\([^)]*\) => )?[`'"]([^`'"]+)[`'"]/gm)].map((m) => m[1].replace(/\$\{(\w+)\}/g, '{$1}'));
+  const kit = readFileSync(new URL('../src/lib/hourly-limit.js', import.meta.url), 'utf8');
+  const named = (text) => [...text.matchAll(/^(?:export )?const \w*(?:KEY|META|INDEX|Key)\w* = (?:\([^)]*\) => )?[`'"]([^`'"]+)[`'"]/gm)].map((m) => m[1].replace(/\$\{(\w+)\}/g, '{$1}'));
+  assert.ok(/return `hourly-limit:admin:\$\{createHash/.test(kit), "the kit's administrator record is hourly-limit:admin:<hash>");
+  const defined = [...named(store), ...named(kit), 'hourly-limit:admin:{id}'];
   assert.deepEqual(defined.sort(), Object.keys(KEYS).sort(), 'a key was added to or taken from store.js: list it here, and give it a source if it can hold an account ID');
   for (const [pattern, what] of Object.entries(KEYS)) {
     const key = sample(pattern);

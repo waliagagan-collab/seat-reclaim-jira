@@ -219,3 +219,18 @@ The app now reports the account IDs it keeps to Atlassian once a week and erases
 - **Suggested release summary (62/80):** Weekly personal data report: data of closed accounts is erased
 - **Suggested release notes:** Once a week the app reports the account IDs it keeps to Atlassian, and it erases those of accounts that were closed: their rows leave the list, their History entries and protected-list entries are removed, and an admin whose account was closed shows as "Closed account" in History. Totals stay until the next scan. New permission: report personal data.
 - **Website:** the privacy page and the docs need the matching text at the next website deploy: History is kept for good except entries about closed accounts, and the weekly report and its permission.
+
+## Production 4.2.0, 4 December 2026
+
+- Production deploy 4.2.0: a minor version, with the scopes and egress production already
+  had. It carries the hourly points limit. 229 tests, lint clean. The production build was
+  not opened on a site; the same commit was tried on development.
+- The deploy made Marketplace version 4.2.0 (build 2001050, app 1825851557) with "Minor version
+  update". It now has the text below, set and read back from the form. Nothing else on the
+  listing was changed.
+- Release summary (74 / 80): Keeps to Jira's hourly request limit; a reclaim stops cleanly at the limit
+- Release notes: The app now keeps to the hourly limit Atlassian sets on the requests an app may make. Before each person, a reclaim checks that there is room for every change that person needs, so nobody is left half way. If the limit is reached, each person not reached gets a Not processed line. A scan reads each access group once. A busy answer to the administrator check is shown as busy, not as no access.
+- Not changed: the Privacy & Security tab and the privacy page on telcoma.app. The limit code
+  keeps a count of points spent in the hour (`hourly-limit:spent`) and, for two minutes, a passed administrator check under a key made from a hash of the
+  account ID (`hourly-limit:admin:<hash>`). Whether the tab's "Data stored" answer needs this is
+  Gagan's to decide and submit.
